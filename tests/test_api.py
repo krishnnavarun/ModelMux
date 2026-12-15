@@ -272,3 +272,18 @@ def test_omitted_max_tokens_uses_configured_default(client):
     resp = client.post("/v1/chat", json={"prompt": "What is 2+2?"})
     assert resp.status_code == 200
     assert seen == [expected_default]
+
+
+def test_delete_request_removes_logged_row(client, db_path):
+    """DELETE /v1/requests/{id} removes the target row and returns 404 if missing."""
+    created = client.post("/v1/chat", json={"prompt": "delete this test prompt"}).json()
+    req_id = created["routing"]["request_id"]
+    assert any(r["id"] == req_id for r in rows(db_path))
+
+    res = client.delete(f"/v1/requests/{req_id}")
+    assert res.status_code == 200
+    assert res.json() == {"deleted": True, "id": req_id}
+    assert not any(r["id"] == req_id for r in rows(db_path))
+
+    missing = client.delete(f"/v1/requests/{req_id}")
+    assert missing.status_code == 404

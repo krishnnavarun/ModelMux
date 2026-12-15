@@ -93,3 +93,20 @@ def log_request(record: dict) -> None:
             conn.execute(sql, values)
     except Exception as exc:  # noqa: BLE001 -- deliberate: logging must not fail a request
         print(f"[db] failed to log request {record.get('id')}: {exc}", file=sys.stderr)
+
+
+def delete_request(request_id: str, path: Path | None = None) -> bool:
+    """Remove one logged row by ID. Returns True if a row was deleted."""
+    target = path or _db_path
+    if target is None or not Path(target).exists():
+        return False
+
+    try:
+        with closing(sqlite3.connect(target, timeout=5.0)) as conn, conn:
+            cursor = conn.execute(
+                "DELETE FROM requests WHERE id = ?", (request_id,)
+            )
+            return cursor.rowcount > 0
+    except Exception as exc:  # noqa: BLE001
+        print(f"[db] failed to delete request {request_id}: {exc}", file=sys.stderr)
+        return False

@@ -48,6 +48,7 @@ simple choice. Do not add a vector database. If scan time exceeds 30ms, say so
 and we'll discuss." Measured numbers are in DECISIONS.md D16.
 """
 
+import asyncio
 import hashlib
 import json
 import sys
@@ -76,13 +77,16 @@ MAX_CANDIDATES = 3
 LENGTH_RATIO_MIN = 0.5
 
 VERSION_KEY = "mm:version"
+DEFAULT_SCOPE = "global"
 
 _redis = None
+_redis_loop = None
 _available = False
 _config = None
 
 # In-process mirror of the vectors. See _refresh_mirror().
 _mirror_ids: list[str] = []
+_mirror_scopes = None      # numpy (n,) of 12-char scope tags, or None
 _mirror_matrix = None      # numpy (n, 384), or None
 _mirror_version: int = -1
 
@@ -98,6 +102,7 @@ class CacheHit:
     similarity: float
     cached_at: str
     entry_id: str
+    user_scope: str = DEFAULT_SCOPE
 
 
 def _wsl_redis_url() -> str | None:
@@ -133,14 +138,28 @@ async def _try_connect(url: str):
     """Return a live client for `url`, or None."""
     import redis.asyncio as aioredis
 
-    client = aioredis.from_url(url, decode_responses=False,
-                               socket_connect_timeout=5)
+    client = aioredis.from_url(
+        url,
+        decode_responses=False,
+        socket_connect_timeout=2,
+        socket_keepalive=True,
+        health_check_interval=15,
+    )
     try:
         await client.ping()
         return client
     except Exception:  # noqa: BLE001
         await client.aclose()
         return None
+
+
+async def _reconnect() -> bool:
+    """Drop a stale Redis client (e.g. dropped WSL localhost forward) and reconnect."""
+    if _config is None:
+        return False
+    await close()
+    await init(_config)
+    return available()
 
 
 async def init(config) -> None:
@@ -154,13 +173,18 @@ async def init(config) -> None:
     still answer requests without it. Every miss simply becomes a provider
     call, which is what a cold cache does anyway.
     """
-    global _redis, _available, _config
+    global _redis, _redis_loop, _available, _config
     _config = config
 
-    # Idempotent, same reasoning as embedding.init(): the lifespan runs per
-    # TestClient, and reconnecting Redis for every test is pure overhead.
-    if _redis is not None and _available:
+    running_loop = asyncio.get_running_loop()
+    # Idempotent per event loop: TestClient runs its own loop, so only reuse
+    # the client when it belongs to the currently executing loop.
+    if _redis is not None and _available and _redis_loop is running_loop:
         return
+    if _redis is not None and _redis_loop is not running_loop:
+        _redis = None
+        _redis_loop = None
+        _available = False
 
     import os
 
@@ -187,7 +211,7 @@ async def init(config) -> None:
     for url in [c for c in candidates if c]:
         client = await _try_connect(url)
         if client is not None:
-            _redis, _available = client, True
+            _redis, _redis_loop, _available = client, running_loop, True
             size = await _redis.zcard(INDEX_KEY)
             print(f"[cache] connected to {url}, {size} entries", file=sys.stderr)
             return
@@ -196,7 +220,7 @@ async def init(config) -> None:
     if wsl_url:
         client = await _try_connect(wsl_url)
         if client is not None:
-            _redis, _available = client, True
+            _redis, _redis_loop, _available = client, running_loop, True
             size = await _redis.zcard(INDEX_KEY)
             print(f"[cache] connected via WSL IP {wsl_url}, {size} entries",
                   file=sys.stderr)
@@ -226,7 +250,7 @@ async def close() -> None:
     "RuntimeError: Event loop is closed". That is exactly what happened when
     the cache tests left a client behind for the metrics tests to trip over.
     """
-    global _redis, _available, _mirror_matrix, _mirror_version
+    global _redis, _redis_loop, _available, _mirror_ids, _mirror_scopes, _mirror_matrix, _mirror_version
 
     if _redis is not None:
         try:
@@ -235,7 +259,10 @@ async def close() -> None:
             pass
 
     _redis = None
+    _redis_loop = None
     _available = False
+    _mirror_ids = []
+    _mirror_scopes = None
     _mirror_matrix = None
     _mirror_version = -1
 
@@ -251,6 +278,25 @@ def available() -> bool:
 
 def _prompt_hash(prompt: str) -> str:
     return hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+
+
+def normalize_scope(user_scope: str | None) -> str:
+    """Normalise an optional tenant/user scope, defaulting to global."""
+    cleaned = (user_scope or "").strip()
+    return cleaned or DEFAULT_SCOPE
+
+
+def _scope_tag(scope: str) -> str:
+    """Deterministic 12-char key-safe tag isolating entries by scope."""
+    return hashlib.sha256(scope.encode("utf-8")).hexdigest()[:12]
+
+
+def _entry_scope_tag(entry_id: bytes | str) -> str:
+    """Extract the scope tag from an index ID (untagged legacy entries map to global)."""
+    text = entry_id.decode() if isinstance(entry_id, bytes) else entry_id
+    if ":" in text:
+        return text.split(":", 1)[0]
+    return _scope_tag(DEFAULT_SCOPE)
 
 
 # ---------------------------------------------------------------------------
@@ -370,8 +416,13 @@ def is_inverted(a: str, b: str) -> bool:
     return False
 
 
-async def lookup(prompt: str) -> tuple[CacheHit | None, float]:
-    """Find a semantically equivalent cached answer.
+async def lookup(
+    prompt: str,
+    *,
+    user_scope: str | None = None,
+    vector=None,
+) -> tuple[CacheHit | None, float]:
+    """Find a semantically equivalent cached answer inside `user_scope`.
 
     Returns (hit or None, lookup_ms). The timing is returned rather than
     logged because it goes into the response and the database row -- SPEC's
@@ -382,86 +433,100 @@ async def lookup(prompt: str) -> tuple[CacheHit | None, float]:
     if not available():
         return None, 0.0
 
-    query = embedding.encode(prompt)
+    scope = normalize_scope(user_scope)
+    target_tag = _scope_tag(scope)
+
+    query = vector if vector is not None else embedding.encode(prompt)
     if query is None:
         return None, (time.perf_counter() - started) * 1000
 
-    try:
-        live_ids, matrix = await _refresh_mirror()
-        if matrix is None or not live_ids:
-            return None, (time.perf_counter() - started) * 1000
+    for attempt in range(2):
+        try:
+            live_ids, live_scopes, matrix = await _refresh_mirror()
+            if matrix is None or not live_ids or live_scopes is None:
+                return None, (time.perf_counter() - started) * 1000
 
-        # Both sides are unit vectors, so the dot product IS cosine similarity.
-        similarities = matrix @ query
+            scope_mask = live_scopes == target_tag
+            if not np.any(scope_mask):
+                return None, (time.perf_counter() - started) * 1000
 
-        threshold = _config.cache["similarity_threshold"]
+            # Both sides are unit vectors, so the dot product IS cosine similarity.
+            # Mask out entries from other scopes so user A never receives user B's answer.
+            similarities = np.where(scope_mask, matrix @ query, -1.0)
 
-        # Candidates above the threshold, most similar first. More than one is
-        # considered because the guard may reject the closest match -- and the
-        # runner-up can still be a legitimate hit. Capped at 3: beyond that the
-        # extra Redis round trips cost more than the marginal hit is worth.
-        ranked = np.argsort(similarities)[::-1][:MAX_CANDIDATES]
+            threshold = _config.cache["similarity_threshold"]
 
-        answer = None
-        best_score = 0.0
-        entry_id = ""
-        for idx in ranked:
-            score = float(similarities[idx])
-            if score < threshold:
+            # Candidates above the threshold, most similar first. More than one is
+            # considered because the guard may reject the closest match -- and the
+            # runner-up can still be a legitimate hit. Capped at 3: beyond that the
+            # extra Redis round trips cost more than the marginal hit is worth.
+            ranked = np.argsort(similarities)[::-1][:MAX_CANDIDATES]
+
+            answer = None
+            best_score = 0.0
+            entry_id = ""
+            for idx in ranked:
+                score = float(similarities[idx])
+                if score < threshold:
+                    break
+
+                candidate_id = live_ids[int(idx)].decode()
+                raw_answer = await _redis.get(ANS_PREFIX + candidate_id)
+                if raw_answer is None:
+                    # Expired between the index read and now. A miss for this
+                    # candidate, not an error.
+                    continue
+
+                candidate = json.loads(raw_answer)
+                if normalize_scope(candidate.get("user_scope")) != scope:
+                    continue
+
+                # THE SECOND GATE. Similarity alone is provably insufficient:
+                # "Convert 32 Fahrenheit to Celsius" and "Convert 32 Celsius to
+                # Fahrenheit" score 0.9903 and have different answers. See
+                # DECISIONS.md D16 and is_inverted() above.
+                # Truncation collision guard. Vectors are built from the first
+                # EMBED_MAX_CHARS only, so two prompts identical in their opening
+                # and divergent afterwards embed the same. Comparing full lengths
+                # catches that -- cheap, and the alternative is a wrong answer.
+                cached_prompt = candidate.get("prompt", "")
+                longer = max(len(prompt), len(cached_prompt)) or 1
+                shorter = min(len(prompt), len(cached_prompt))
+                if shorter / longer < LENGTH_RATIO_MIN:
+                    print(f"[cache] length guard blocked a {score:.4f} match "
+                          f"({len(prompt)} vs {len(cached_prompt)} chars)",
+                          file=sys.stderr)
+                    continue
+
+                if is_inverted(prompt, cached_prompt):
+                    print(f"[cache] inversion guard blocked a {score:.4f} match",
+                          file=sys.stderr)
+                    continue
+
+                answer, best_score, entry_id = candidate, score, candidate_id
                 break
 
-            candidate_id = live_ids[int(idx)].decode()
-            raw_answer = await _redis.get(ANS_PREFIX + candidate_id)
-            if raw_answer is None:
-                # Expired between the index read and now. A miss for this
-                # candidate, not an error.
+            if answer is None:
+                return None, (time.perf_counter() - started) * 1000
+
+            hit = CacheHit(
+                response=answer["response"],
+                tier=answer["tier"],
+                model=answer["model"],
+                tokens_out=answer.get("tokens_out", 0),
+                similarity=round(best_score, 4),
+                cached_at=answer.get("created_at", ""),
+                entry_id=entry_id,
+                user_scope=scope,
+            )
+            return hit, (time.perf_counter() - started) * 1000
+
+        except Exception as exc:  # noqa: BLE001
+            if attempt == 0 and await _reconnect():
                 continue
-
-            candidate = json.loads(raw_answer)
-
-            # THE SECOND GATE. Similarity alone is provably insufficient:
-            # "Convert 32 Fahrenheit to Celsius" and "Convert 32 Celsius to
-            # Fahrenheit" score 0.9903 and have different answers. See
-            # DECISIONS.md D16 and is_inverted() above.
-            # Truncation collision guard. Vectors are built from the first
-            # EMBED_MAX_CHARS only, so two prompts identical in their opening
-            # and divergent afterwards embed the same. Comparing full lengths
-            # catches that -- cheap, and the alternative is a wrong answer.
-            cached_prompt = candidate.get("prompt", "")
-            longer = max(len(prompt), len(cached_prompt)) or 1
-            shorter = min(len(prompt), len(cached_prompt))
-            if shorter / longer < LENGTH_RATIO_MIN:
-                print(f"[cache] length guard blocked a {score:.4f} match "
-                      f"({len(prompt)} vs {len(cached_prompt)} chars)",
-                      file=sys.stderr)
-                continue
-
-            if is_inverted(prompt, cached_prompt):
-                print(f"[cache] inversion guard blocked a {score:.4f} match",
-                      file=sys.stderr)
-                continue
-
-            answer, best_score, entry_id = candidate, score, candidate_id
-            break
-
-        if answer is None:
+            # A broken cache must never fail a request. Report and miss.
+            print(f"[cache] lookup failed: {exc}", file=sys.stderr)
             return None, (time.perf_counter() - started) * 1000
-
-        hit = CacheHit(
-            response=answer["response"],
-            tier=answer["tier"],
-            model=answer["model"],
-            tokens_out=answer.get("tokens_out", 0),
-            similarity=round(best_score, 4),
-            cached_at=answer.get("created_at", ""),
-            entry_id=entry_id,
-        )
-        return hit, (time.perf_counter() - started) * 1000
-
-    except Exception as exc:  # noqa: BLE001
-        # A broken cache must never fail a request. Report and miss.
-        print(f"[cache] lookup failed: {exc}", file=sys.stderr)
-        return None, (time.perf_counter() - started) * 1000
 
 
 async def _refresh_mirror():
@@ -495,51 +560,66 @@ async def _refresh_mirror():
     SPEC 8.5 forbids a vector database, and this is not one: it is the same
     linear scan, over a local copy.
     """
-    global _mirror_ids, _mirror_matrix, _mirror_version
+    global _mirror_ids, _mirror_scopes, _mirror_matrix, _mirror_version
 
     version = int(await _redis.get(VERSION_KEY) or 0)
-    if version == _mirror_version and _mirror_matrix is not None:
-        return _mirror_ids, _mirror_matrix
+    if (
+        version == _mirror_version
+        and _mirror_matrix is not None
+        and _mirror_scopes is not None
+    ):
+        return _mirror_ids, _mirror_scopes, _mirror_matrix
 
     ids = await _redis.zrange(INDEX_KEY, 0, -1)
     if not ids:
-        _mirror_ids, _mirror_matrix, _mirror_version = [], None, version
-        return [], None
+        _mirror_ids, _mirror_scopes, _mirror_matrix, _mirror_version = [], None, None, version
+        return [], None, None
 
     raw_vectors = await _redis.mget([VEC_PREFIX + i.decode() for i in ids])
 
     # TTL expiry removes mm:vec but leaves its id in the index. Filter the
     # holes here and clean them up lazily -- a background sweeper would be more
     # code for a problem that resolves itself on the next lookup.
-    live_ids, live_vectors, stale = [], [], []
+    live_ids, live_scopes, live_vectors, stale = [], [], [], []
     for entry_id, raw in zip(ids, raw_vectors):
         if raw is None:
             stale.append(entry_id)
         else:
             live_ids.append(entry_id)
+            live_scopes.append(_entry_scope_tag(entry_id))
             live_vectors.append(np.frombuffer(raw, dtype=DTYPE))
 
     if stale:
         await _redis.zrem(INDEX_KEY, *stale)
 
     _mirror_ids = live_ids
+    _mirror_scopes = np.array(live_scopes, dtype="<U12") if live_scopes else None
     _mirror_matrix = np.vstack(live_vectors) if live_vectors else None
     _mirror_version = version
-    return _mirror_ids, _mirror_matrix
+    return _mirror_ids, _mirror_scopes, _mirror_matrix
 
 
-async def store(prompt: str, response: str, tier: str, model: str,
-                tokens_out: int) -> None:
-    """Cache one successful, non-cached response. Never raises."""
+async def store(
+    prompt: str,
+    response: str,
+    tier: str,
+    model: str,
+    tokens_out: int,
+    *,
+    user_scope: str | None = None,
+    vector=None,
+) -> None:
+    """Cache one successful, non-cached response inside `user_scope`. Never raises."""
     if not available():
         return
 
     try:
-        vector = embedding.encode(prompt)
-        if vector is None:
+        vec = vector if vector is not None else embedding.encode(prompt)
+        if vec is None:
             return
 
-        entry_id = _prompt_hash(prompt)[:32]
+        scope = normalize_scope(user_scope)
+        entry_id = f"{_scope_tag(scope)}:{_prompt_hash(prompt)[:24]}"
         created_at = time.time()
         ttl = int(_config.cache.get("ttl_seconds", 86400))
 
@@ -556,6 +636,7 @@ async def store(prompt: str, response: str, tier: str, model: str,
             # is not a permanent transcript. See DECISIONS.md D16.
             "prompt": prompt,
             "prompt_hash": _prompt_hash(prompt),
+            "user_scope": scope,
             "response": response,
             "tier": tier,
             "model": model,
@@ -564,18 +645,26 @@ async def store(prompt: str, response: str, tier: str, model: str,
                                         time.gmtime(created_at)),
         })
 
-        # Pipelined: four commands, one round trip.
-        pipe = _redis.pipeline()
-        pipe.setex(VEC_PREFIX + entry_id, ttl,
-                   vector.astype(DTYPE).tobytes())
-        pipe.setex(ANS_PREFIX + entry_id, ttl, payload)
-        pipe.zadd(INDEX_KEY, {entry_id: created_at})
-        # Bump the version so every process (including this one) knows the
-        # mirror is stale.
-        pipe.incr(VERSION_KEY)
-        await pipe.execute()
+        # Pipelined: four commands, one round trip. Retry once if the idle
+        # WSL localhost tunnel dropped while the LLM was generating.
+        for attempt in range(2):
+            try:
+                pipe = _redis.pipeline()
+                pipe.set(VEC_PREFIX + entry_id, vec.astype(DTYPE).tobytes(), ex=ttl)
+                pipe.set(ANS_PREFIX + entry_id, payload, ex=ttl)
+                pipe.zadd(INDEX_KEY, {entry_id: created_at})
+                # Bump the version so every process (including this one) knows the
+                # mirror is stale.
+                pipe.incr(VERSION_KEY)
+                await pipe.execute()
 
-        await _evict_if_over_capacity()
+                await _evict_if_over_capacity()
+                return
+            except Exception as exc:  # noqa: BLE001
+                if attempt == 0 and await _reconnect():
+                    continue
+                print(f"[cache] store failed: {exc}", file=sys.stderr)
+                return
 
     except Exception as exc:  # noqa: BLE001
         print(f"[cache] store failed: {exc}", file=sys.stderr)

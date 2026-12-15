@@ -27,6 +27,7 @@ class ChatRequest(BaseModel):
     # part of normal operation; both are honoured from Stage 3 / Stage 4.
     force_tier: Literal["small", "mid", "large"] | None = None
     bypass_cache: bool = False
+    user_scope: str | None = Field(default=None, max_length=128)
 
 
 class Signals(BaseModel):
@@ -55,6 +56,7 @@ class Routing(BaseModel):
     provider: str
     model: str
     cache_hit: bool
+    user_scope: str | None = None
     complexity_score: float | None
     signals: Signals
     escalated: bool

@@ -274,11 +274,88 @@ def test_inversion_survives_a_high_similarity_score(redis_cache, loop, cfg):
     )
 
 
+def test_user_scope_isolates_cached_answers(redis_cache, loop):
+    """A prompt cached for user_a must never be served to user_b or global."""
+    loop.run_until_complete(cache.clear())
+
+    async def run():
+        await cache.store(
+            "What is my account balance?",
+            "Account A balance is $100.",
+            "small",
+            "m",
+            7,
+            user_scope="user_a",
+        )
+        miss_b, _ = await cache.lookup(
+            "What is my account balance?", user_scope="user_b"
+        )
+        miss_global, _ = await cache.lookup("What is my account balance?")
+        hit_a, _ = await cache.lookup(
+            "What is my account balance?", user_scope="user_a"
+        )
+        return miss_b, miss_global, hit_a
+
+    miss_b, miss_global, hit_a = loop.run_until_complete(run())
+    assert miss_b is None
+    assert miss_global is None
+    assert hit_a is not None
+    assert hit_a.response == "Account A balance is $100."
+    assert hit_a.user_scope == "user_a"
+
+
+def test_same_prompt_stored_separately_per_scope(redis_cache, loop):
+    """Identical prompts under different scopes keep independent answers."""
+    loop.run_until_complete(cache.clear())
+
+    async def run():
+        await cache.store("Who is logged in?", "Alice", "small", "m", 1, user_scope="alice")
+        await cache.store("Who is logged in?", "Bob", "small", "m", 1, user_scope="bob")
+        hit_a, _ = await cache.lookup("Who is logged in?", user_scope="alice")
+        hit_b, _ = await cache.lookup("Who is logged in?", user_scope="bob")
+        total = await cache.size()
+        return hit_a, hit_b, total
+
+    hit_a, hit_b, total = loop.run_until_complete(run())
+    assert total == 2
+    assert hit_a is not None and hit_a.response == "Alice"
+    assert hit_b is not None and hit_b.response == "Bob"
+
+
+def test_cache_reconnects_after_dropped_connection(redis_cache, cfg, loop, monkeypatch):
+    """If an idle Redis socket (e.g. WSL localhost tunnel) drops mid-session,
+    store() and lookup() reconnect and complete instead of silently dropping."""
+    loop.run_until_complete(cache.clear())
+    reconnected = []
+    real_reconnect = cache._reconnect
+
+    async def spy_reconnect():
+        reconnected.append(True)
+        return await real_reconnect()
+
+    class BrokenRedis:
+        def pipeline(self):
+            raise ConnectionError("simulated WSL localhost drop")
+
+    monkeypatch.setattr(cache, "_reconnect", spy_reconnect)
+    monkeypatch.setattr(cache, "_redis", BrokenRedis())
+
+    async def run():
+        await cache.store("Capital of France?", "Paris.", "small", "m", 2)
+        return await cache.lookup("Capital of France?")
+
+    hit, _ = loop.run_until_complete(run())
+    assert reconnected == [True]
+    assert hit is not None
+    assert hit.response == "Paris."
+    loop.run_until_complete(cache.clear())
+
+
 # ---------------------------------------------------------------------------
 # END TO END -- required by SPEC section 9
 # ---------------------------------------------------------------------------
 
-def test_cache_hit_calls_no_provider(redis_cache, loop, monkeypatch):
+def test_cache_hit_calls_no_provider(redis_cache, cfg, loop, monkeypatch):
     """SPEC section 9: "Cache hit returns without calling any provider --
     assert the mock was not invoked."
 
@@ -299,36 +376,100 @@ def test_cache_hit_calls_no_provider(redis_cache, loop, monkeypatch):
 
     loop.run_until_complete(cache.clear())
 
-    with TestClient(app) as client:
-        # MODELMUX_MOCK_PROVIDERS builds a SEPARATE mock per provider name, so
-        # picking one arbitrarily counts calls on an adapter the router may
-        # never choose. Summing across all of them counts "did ANY provider get
-        # called", which is the actual question.
-        mocks = list(client.app.state.providers.values())
-        for m in mocks:
-            m.text = "Tokyo."
-        total_calls = lambda: sum(m.calls for m in mocks)
+    try:
+        with TestClient(app) as client:
+            # MODELMUX_MOCK_PROVIDERS builds a SEPARATE mock per provider name, so
+            # picking one arbitrarily counts calls on an adapter the router may
+            # never choose. Summing across all of them counts "did ANY provider get
+            # called", which is the actual question.
+            mocks = list(client.app.state.providers.values())
+            for m in mocks:
+                m.text = "Tokyo."
+            total_calls = lambda: sum(m.calls for m in mocks)
 
-        prompt = "What is the capital of Japan?"
+            prompt = "What is the capital of Japan?"
 
-        first = client.post("/v1/chat", json={"prompt": prompt}).json()
-        assert first["routing"]["cache_hit"] is False
-        calls_after_miss = total_calls()
-        assert calls_after_miss >= 1, "a miss must call a provider"
+            first = client.post("/v1/chat", json={"prompt": prompt}).json()
+            assert first["routing"]["cache_hit"] is False
+            calls_after_miss = total_calls()
+            assert calls_after_miss >= 1, "a miss must call a provider"
 
-        # The store is a BackgroundTask, so it lands just after the response.
-        time.sleep(0.5)
+            # The store is a BackgroundTask, so it lands just after the response.
+            time.sleep(0.5)
 
-        second = client.post("/v1/chat", json={"prompt": prompt}).json()
+            second = client.post("/v1/chat", json={"prompt": prompt}).json()
 
-        assert second["routing"]["cache_hit"] is True
-        assert second["response"] == "Tokyo."
-        # THE ASSERTION THAT MATTERS: no additional provider call.
-        assert total_calls() == calls_after_miss, (
-            f"a cache hit called a provider: "
-            f"{calls_after_miss} -> {total_calls()}"
-        )
-        assert second["routing"]["cost_usd"] == 0.0
-        assert second["routing"]["attempts"] == 0
+            assert second["routing"]["cache_hit"] is True
+            assert second["response"] == "Tokyo."
+            # THE ASSERTION THAT MATTERS: no additional provider call.
+            assert total_calls() == calls_after_miss, (
+                f"a cache hit called a provider: "
+                f"{calls_after_miss} -> {total_calls()}"
+            )
+            assert second["routing"]["cost_usd"] == 0.0
+            assert second["routing"]["attempts"] == 0
+    finally:
+        # TestClient lifespan shutdown closed cache; reconnect on module loop.
+        loop.run_until_complete(cache.init(cfg))
+        loop.run_until_complete(cache.clear())
+
+
+def test_end_to_end_user_scope_and_vector_reuse(redis_cache, cfg, loop, monkeypatch):
+    """POST /v1/chat isolates cache by scope & runs MiniLM once per short prompt."""
+    import os
+    import time
+
+    from app.classifier import embedding
+
+    monkeypatch.setenv("MODELMUX_MOCK_PROVIDERS", "1")
+    os.environ.pop("MODELMUX_CACHE_DISABLED", None)
+
+    from fastapi.testclient import TestClient
+
+    from app.main import app
 
     loop.run_until_complete(cache.clear())
+
+    encode_calls = []
+    real_encode_clipped = embedding._encode_clipped
+
+    def spy_encode_clipped(text: str):
+        encode_calls.append(text)
+        return real_encode_clipped(text)
+
+    monkeypatch.setattr(embedding, "_encode_clipped", spy_encode_clipped)
+
+    try:
+        with TestClient(app) as client:
+            for m in client.app.state.providers.values():
+                m.text = "Tenant-1 secret answer."
+
+            prompt = "What is the capital of Japan?"
+            first = client.post(
+                "/v1/chat", json={"prompt": prompt, "user_scope": "tenant_1"}
+            ).json()
+            assert first["routing"]["cache_hit"] is False
+            assert first["routing"]["user_scope"] == "tenant_1"
+            assert len(encode_calls) == 1, (
+                f"expected 1 MiniLM pass for classify+lookup+store, got {len(encode_calls)}"
+            )
+
+            time.sleep(0.5)
+
+            # Different user_scope must miss (does not receive tenant_1 answer).
+            other = client.post(
+                "/v1/chat", json={"prompt": prompt, "user_scope": "tenant_2"}
+            ).json()
+            assert other["routing"]["cache_hit"] is False
+            assert other["routing"]["user_scope"] == "tenant_2"
+
+            # Matching X-User-Scope header must hit tenant_1 entry.
+            again = client.post(
+                "/v1/chat", json={"prompt": prompt}, headers={"X-User-Scope": "tenant_1"}
+            ).json()
+            assert again["routing"]["cache_hit"] is True
+            assert again["routing"]["user_scope"] == "tenant_1"
+            assert again["response"] == "Tenant-1 secret answer."
+    finally:
+        loop.run_until_complete(cache.init(cfg))
+        loop.run_until_complete(cache.clear())

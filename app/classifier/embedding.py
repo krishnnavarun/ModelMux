@@ -28,6 +28,7 @@ decision must be cheaper than the request it routes. `all-MiniLM-L6-v2` is a
 ~10ms. It is a matrix multiply, not a generation.
 """
 
+from contextlib import nullcontext
 import json
 import sys
 import time
@@ -142,6 +143,17 @@ def available() -> bool:
     return _available
 
 
+def _encode_clipped(text: str):
+    """Run one MiniLM forward pass on already-clipped text inside inference_mode."""
+    if not _available:
+        return None
+    torch = sys.modules.get("torch")
+    ctx = torch.inference_mode() if torch is not None else nullcontext()
+    with ctx:
+        return _model.encode([text], normalize_embeddings=True,
+                             show_progress_bar=False)[0]
+
+
 def encode(text: str):
     """Encode one string to a unit-length vector, or None if unavailable.
 
@@ -155,21 +167,18 @@ def encode(text: str):
     """
     if not _available:
         return None
-    return _model.encode([text[:EMBED_MAX_CHARS]], normalize_embeddings=True,
-                         show_progress_bar=False)[0]
+    return _encode_clipped(text[:EMBED_MAX_CHARS])
 
 
-def classify(prompt: str, k: int = DEFAULT_K) -> tuple[str | None, float]:
-    """Return (tier, confidence) from the k nearest labelled examples.
+def classify_with_vector(prompt: str, k: int = DEFAULT_K):
+    """Return (tier, confidence, embed_text, query_vector) from the k nearest examples.
 
-    Confidence is the fraction of the k neighbours that agreed -- 5/5 is 1.0,
-    3/5 is 0.6. That is a measure of how *clustered* the neighbourhood is, not
-    a probability, and it is what `escalate_on_low_confidence` acts on.
-
-    Returns (None, 0.0) when the model is unavailable.
+    Exposing the embedded question string and its unit vector lets the caller
+    reuse that vector for semantic cache lookup/store within the same request
+    when the cache embeds the identical text (saving 1-2 extra forward passes).
     """
     if not _available:
-        return None, 0.0
+        return None, 0.0, "", None
 
     # Embed the QUESTION, not the whole prompt. Two reasons, and both matter:
     #
@@ -183,11 +192,10 @@ def classify(prompt: str, k: int = DEFAULT_K) -> tuple[str | None, float]:
     # all-MiniLM-L6-v2 truncates at 256 tokens anyway, so a long prompt was
     # being silently clipped -- at an arbitrary point, keeping the context and
     # discarding the question at the end. This makes the choice deliberate.
-    target = signals.question_part(prompt)
-
-    query = _model.encode([target[:EMBED_MAX_CHARS]],
-                          normalize_embeddings=True,
-                          show_progress_bar=False)[0]
+    embed_text = signals.question_part(prompt)[:EMBED_MAX_CHARS]
+    query = _encode_clipped(embed_text)
+    if query is None:
+        return None, 0.0, embed_text, None
 
     # Both sides are unit vectors, so the dot product IS cosine similarity.
     similarities = _vectors @ query
@@ -208,4 +216,17 @@ def classify(prompt: str, k: int = DEFAULT_K) -> tuple[str | None, float]:
     winners = [t for t, c in counts.items() if c == best_count]
     tier = max(winners, key=lambda t: order[t])
 
-    return tier, best_count / k
+    return tier, best_count / k, embed_text, query
+
+
+def classify(prompt: str, k: int = DEFAULT_K) -> tuple[str | None, float]:
+    """Return (tier, confidence) from the k nearest labelled examples.
+
+    Confidence is the fraction of the k neighbours that agreed -- 5/5 is 1.0,
+    3/5 is 0.6. That is a measure of how *clustered* the neighbourhood is, not
+    a probability, and it is what `escalate_on_low_confidence` acts on.
+
+    Returns (None, 0.0) when the model is unavailable.
+    """
+    tier, confidence, _, _ = classify_with_vector(prompt, k)
+    return tier, confidence

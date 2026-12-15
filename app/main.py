@@ -187,6 +187,14 @@ async def recent_requests(limit: int = 50):
     return {"requests": metrics.get_recent(config.db_path, limit)}
 
 
+@app.delete("/v1/requests/{request_id}")
+async def delete_request_row(request_id: str):
+    """Delete one request row from the dashboard log by its request ID."""
+    if not db.delete_request(request_id, config.db_path):
+        return JSONResponse(status_code=404, content={"error": "request not found"})
+    return {"deleted": True, "id": request_id}
+
+
 @app.post("/v1/compare")
 async def compare(request: ChatRequest, http_request: Request):
     """Run one prompt through the router AND the baseline tier (SPEC section 5).
@@ -371,10 +379,29 @@ async def chat(request: ChatRequest, background: BackgroundTasks,
     # decision is recorded on a hit too -- so a cached row still shows which
     # tier the router WOULD have chosen. Without that, cache hits would be
     # blind spots in the routing statistics the whole project is measured by.
+    scope = cache.normalize_scope(
+        request.user_scope or http_request.headers.get("X-User-Scope")
+    )
+    cache_vector = None
     cache_lookup_ms = None
     if not request.bypass_cache and cache.available():
-        hit, cache_lookup_ms = await cache.lookup(request.prompt)
-        cache_lookup_ms = int(cache_lookup_ms)
+        # Reuse the classifier vector when the full prompt prefix equals the
+        # embedded question part, saving extra MiniLM passes within this request.
+        encode_ms = 0.0
+        if (
+            decision.prompt_vector is not None
+            and decision.embed_text == request.prompt[:embedding.EMBED_MAX_CHARS]
+        ):
+            cache_vector = decision.prompt_vector
+        else:
+            encode_started = time.perf_counter()
+            cache_vector = embedding.encode(request.prompt)
+            encode_ms = (time.perf_counter() - encode_started) * 1000
+
+        hit, lookup_ms = await cache.lookup(
+            request.prompt, user_scope=scope, vector=cache_vector
+        )
+        cache_lookup_ms = int(encode_ms + lookup_ms)
 
         if hit is not None:
             # Zero provider calls, zero cost.
@@ -402,6 +429,7 @@ async def chat(request: ChatRequest, background: BackgroundTasks,
                     "provider": provider_config["name"],
                     "model": hit.model,
                     "cache_hit": True,
+                    "user_scope": scope,
                     "cache_similarity": hit.similarity,
                     "cached_at": hit.cached_at,
                     "complexity_score": decision.complexity_score,
@@ -496,6 +524,7 @@ async def chat(request: ChatRequest, background: BackgroundTasks,
         background.add_task(
             cache.store, request.prompt, result.text, tier,
             result.model, result.tokens_out,
+            user_scope=scope, vector=cache_vector,
         )
 
     signals = decision.signals
@@ -526,6 +555,7 @@ async def chat(request: ChatRequest, background: BackgroundTasks,
             "provider": dispatched.provider_name,
             "model": result.model,
             "cache_hit": False,
+            "user_scope": scope,
             "complexity_score": decision.complexity_score,
             "signals": signals,
             "escalated": decision.escalated or dispatched.escalated,

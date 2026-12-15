@@ -42,6 +42,7 @@ thresholds, not the config shape, not this function's signature.
 """
 
 from dataclasses import dataclass, field
+from typing import Any
 
 from app import tokens
 from app.classifier import embedding, heuristic
@@ -66,6 +67,8 @@ class RoutingDecision:
     escalated: bool = False
     forced: bool = False
     reason: str = ""
+    embed_text: str | None = field(default=None, repr=False, compare=False)
+    prompt_vector: Any = field(default=None, repr=False, compare=False)
 
 
 def score_from_tokens(token_count: int, saturation_tokens: int) -> float:
@@ -142,9 +145,11 @@ def select_tier(prompt: str, config, force_tier: str | None = None) -> RoutingDe
         score, signals = heuristic.score(prompt, saturation)
 
     escalated = False
+    embed_text: str | None = None
+    prompt_vec: Any = None
 
     if mode in ("embedding", "hybrid") and embedding.available():
-        emb_tier, confidence = embedding.classify(prompt)
+        emb_tier, confidence, embed_text, prompt_vec = embedding.classify_with_vector(prompt)
         signals["embedding_tier"] = emb_tier
         signals["embedding_confidence"] = round(confidence, 4)
 
@@ -199,6 +204,8 @@ def select_tier(prompt: str, config, force_tier: str | None = None) -> RoutingDe
                 f"forced to '{force_tier}'; router would have chosen "
                 f"'{tier_for_score(score, config.classifier['thresholds'])}'"
             ),
+            embed_text=embed_text,
+            prompt_vector=prompt_vec,
         )
 
     tier = signals.get("resolved_tier") or tier_for_score(
@@ -212,6 +219,8 @@ def select_tier(prompt: str, config, force_tier: str | None = None) -> RoutingDe
         complexity_score=score,
         signals=signals,
         reason=_explain(mode, score, tier, signals, saturation),
+        embed_text=embed_text,
+        prompt_vector=prompt_vec,
     )
 
 

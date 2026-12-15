@@ -5,7 +5,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     HF_HOME=/app/.cache/huggingface \
     TIKTOKEN_CACHE_DIR=/app/.cache/tiktoken \
     MODELMUX_DB_PATH=/data/modelmux.db \
-    PORT=8000
+    PORT=7860
 
 WORKDIR /app
 
@@ -28,7 +28,7 @@ COPY config.yaml .
 # Writable paths for non-root container platforms (e.g. Hugging Face Spaces UID 1000).
 RUN chmod -R 777 /data /app/.cache
 
-EXPOSE 8000
+EXPOSE 7860
 
 # Single worker: RateLimiter, CircuitBreakers, and SQLite WAL live in-process.
-CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1"]
+CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-7860} --workers 1"]

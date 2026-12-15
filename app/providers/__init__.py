@@ -14,12 +14,14 @@ from app.providers.anthropic import AnthropicProvider
 from app.providers.base import Provider
 from app.providers.google import GoogleProvider
 from app.providers.groq import GroqProvider
+from app.providers.local import LocalProvider
 from app.providers.mock import MockProvider
 
 REGISTRY: dict[str, type[Provider]] = {
     "groq": GroqProvider,
     "google": GoogleProvider,
     "anthropic": AnthropicProvider,
+    "local": LocalProvider,
     "mock": MockProvider,
 }
 

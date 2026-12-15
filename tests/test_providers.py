@@ -9,12 +9,15 @@ that would have.
 import httpx
 import pytest
 
+from app.providers import REGISTRY
 from app.providers.base import (
     ProviderBadRequest,
     ProviderRateLimited,
     ProviderServerError,
+    ProviderTimeout,
 )
 from app.providers.groq import GroqProvider
+from app.providers.local import LocalProvider
 from app.providers.mock import MockProvider
 
 
@@ -83,3 +86,72 @@ def test_mock_raises_requested_failure():
     provider = MockProvider(fail_with="rate_limited")
     with pytest.raises(ProviderRateLimited):
         asyncio.run(provider.complete("hi", "m", 100))
+
+
+# --- local OpenAI-compatible provider --------------------------------------
+
+def test_local_provider_is_registered():
+    assert REGISTRY["local"] is LocalProvider
+
+
+@pytest.mark.parametrize(
+    "status,expected",
+    [
+        (400, ProviderBadRequest),
+        (404, ProviderBadRequest),
+        (429, ProviderRateLimited),
+        (500, ProviderServerError),
+    ],
+)
+def test_local_status_maps_to_correct_error_type(status, expected):
+    assert isinstance(LocalProvider._translate_error(_response(status)), expected)
+
+
+@pytest.mark.anyio
+async def test_local_provider_complete_parses_openai_shape(monkeypatch):
+    monkeypatch.setenv("LOCAL_LLM_URL", "http://local.invalid/v1/chat/completions")
+    monkeypatch.setenv("LOCAL_LLM_API_KEY", "local-token")
+    seen_headers = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_headers.update(dict(request.headers))
+        return httpx.Response(
+            200,
+            json={
+                "model": "qwen2.5-1.5b",
+                "choices": [{"message": {"content": "  Local answer.  "}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 3},
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = LocalProvider(client)
+        result = await provider.complete("hi", "qwen2.5-1.5b", 128)
+
+    assert result.text == "Local answer."
+    assert result.model == "qwen2.5-1.5b"
+    assert result.tokens_in == 12
+    assert result.tokens_out == 3
+    assert seen_headers.get("authorization") == "Bearer local-token"
+
+
+@pytest.mark.anyio
+async def test_local_provider_maps_network_and_empty_content(monkeypatch):
+    monkeypatch.setenv("LOCAL_LLM_URL", "http://local.invalid/v1/chat/completions")
+
+    def empty_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": ""}, "finish_reason": "length"}]},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(empty_handler)) as client:
+        with pytest.raises(ProviderServerError, match="empty content"):
+            await LocalProvider(client).complete("hi", "m", 16)
+
+    def timeout_handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("timed out", request=request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(timeout_handler)) as client:
+        with pytest.raises(ProviderTimeout):
+            await LocalProvider(client).complete("hi", "m", 16)
